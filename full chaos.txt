@@ -1,0 +1,288 @@
+import os, random, math, glob
+from pathlib import Path
+from pydub import AudioSegment, effects
+from pydub.generators import Sine
+import numpy as np
+
+# -------------------------------
+# CONFIG
+# -------------------------------
+DURATION_SEC = 60            # total length
+SR = 44100                   # sample rate (Hz)
+BPM = 170                    # fast & zany
+HALF_BEAT_S = (60.0 / BPM) / 2.0
+
+CONFIG = {
+    "timing": {
+        "intro_music_only_sec": 5.0,
+        "big_pause_at_sec": 42.0,
+        "big_pause_roll_len_sec": 1.8,
+        "sudden_silence_len_sec": HALF_BEAT_S,
+        "post_yell_voice_return_delay_sec": 0.35,
+        "band_duck_start_sec": 47.0,
+        "band_duck_end_sec": 52.0,
+        "band_swell_back_start_sec": 52.0,
+        "band_swell_back_end_sec": 54.0,
+        "final_female_scream_at_sec": 57.6,
+        "end_pad_sec": 0.25
+    },
+    "counts": {
+        "small_pauses": 3,
+        "small_yells": 10,
+        "female_screams": 4,
+        "mutters_instances": 8
+    },
+    "levels": {
+        "music_db": -2.0,
+        "big_yell_db": +6.0,
+        "small_yell_db": +2.0,
+        "female_scream_db": +4.0,
+        "mutter_db": -10.0,
+        "duck_db": -12.0
+    },
+    "fx": {
+        "muffle_lp_hz": 1800,
+        "echo_short_ms": 220,
+        "echo_long_ms": 650,
+        "echo_decay": 0.55,
+        "final_echo_tail_sec": 1.0,
+        "fade_ms": 18
+    }
+}
+
+ROOT = Path(__file__).parent
+ASSETS = {
+    "music": ROOT / "assets" / "music",
+    "yells_male": ROOT / "assets" / "yells_male",
+    "screams_female": ROOT / "assets" / "screams_female",
+    "mutters": ROOT / "assets" / "mutters",
+    "drum_roll": ROOT / "assets" / "drum_roll",
+}
+BUILD = ROOT / "build"
+BUILD.mkdir(parents=True, exist_ok=True)
+
+# -------------------------------
+# Utility functions
+# -------------------------------
+def db_to_amp(db: float) -> float:
+    return 10 ** (db / 20.0)
+
+def load_first_audio(folder: Path):
+    for ext in ("*.wav", "*.mp3", "*.flac", "*.ogg"):
+        files = list(folder.glob(ext))
+        if files:
+            return AudioSegment.from_file(files[0])
+    return None
+
+def load_many(folder: Path):
+    items = []
+    for ext in ("*.wav", "*.mp3", "*.flac", "*.ogg"):
+        for p in folder.glob(ext):
+            try:
+                items.append(AudioSegment.from_file(p))
+            except:
+                pass
+    return items
+
+def ensure_length(seg: AudioSegment, length_ms: int):
+    if len(seg) >= length_ms:
+        return seg[:length_ms]
+    out = AudioSegment.silent(duration=0, frame_rate=seg.frame_rate)
+    while len(out) < length_ms:
+        out += seg
+    return out[:length_ms]
+
+def fade(seg: AudioSegment, ms: int):
+    return seg.fade_in(ms).fade_out(ms)
+
+def lowpass(seg: AudioSegment, cutoff_hz: int):
+    try:
+        return seg.low_pass_filter(cutoff_hz)
+    except:
+        return seg
+
+def add_echo(seg: AudioSegment, delay_ms: int, decay: float, taps: int = 4):
+    out = seg
+    for i in range(1, taps+1):
+        echo = seg - int(3 + 10*i)
+        out = out.overlay(echo, position=delay_ms*i)
+    return out
+
+def soft_duck(music: AudioSegment, start_ms: int, end_ms: int, duck_db: float):
+    pre = music[:start_ms]
+    mid = music[start_ms:end_ms] - abs(duck_db)
+    post = music[end_ms:]
+    return pre + mid + post
+
+def ramp_gain(seg: AudioSegment, start_ms: int, end_ms: int, start_db: float, end_db: float):
+    if start_ms >= end_ms:
+        return seg
+    pre = seg[:start_ms]
+    mid = seg[start_ms:end_ms]
+    post = seg[end_ms:]
+    steps = max(1, int(len(mid) / 20))
+    chunk_len = int(len(mid) / steps)
+    parts = []
+    for i in range(steps):
+        a = start_db + (end_db - start_db) * (i / (steps - 1 if steps > 1 else 1))
+        chunk = mid[i*chunk_len:(i+1)*chunk_len]
+        parts.append(chunk.apply_gain(a))
+    mid_ramped = sum(parts[1:], parts[0]) if parts else mid
+    return pre + mid_ramped + post
+
+# -------------------------------
+# Placeholder music fallback
+# -------------------------------
+def make_placeholder_music():
+    length_ms = int(DURATION_SEC * 1000)
+    base = AudioSegment.silent(duration=length_ms, frame_rate=SR)
+    beat_ms = int(60_000 / BPM)
+    click = Sine(60).to_audio_segment(duration=60).apply_gain(-2)
+    snare = Sine(180).to_audio_segment(duration=30).apply_gain(-4)
+    hat = Sine(8000).to_audio_segment(duration=10).apply_gain(-18)
+    for t in range(0, length_ms, beat_ms):
+        base = base.overlay(hat, position=t)
+        base = base.overlay(hat, position=t + beat_ms//2)
+        if ((t//beat_ms) % 2) == 0:
+            base = base.overlay(click, position=t)
+        else:
+            base = base.overlay(snare, position=t)
+    return base.apply_gain(-10)
+
+# -------------------------------
+# Main build
+# -------------------------------
+def main():
+    T = CONFIG["timing"]
+    C = CONFIG["counts"]
+    L = CONFIG["levels"]
+    F = CONFIG["fx"]
+
+    music_file = load_first_audio(ASSETS["music"])
+    if music_file is None:
+        print("No music found. Generating placeholder beat...")
+        music = make_placeholder_music()
+    else:
+        music = music_file.set_frame_rate(SR)
+        if music.channels == 1:
+            music = AudioSegment.from_mono_audiosegments(music, music)
+        music = ensure_length(music, int((DURATION_SEC + T["end_pad_sec"]) * 1000))
+        music = music.apply_gain(L["music_db"])
+
+    length_ms = int((DURATION_SEC + T["end_pad_sec"]) * 1000)
+    master = music[:length_ms]
+
+    beat_ms = int(60_000 / BPM)
+    for i in range(C["small_pauses"]):
+        t_ms = random.randint(8_000, 28_000)
+        pause_len = int(beat_ms * random.choice([0.25, 0.5]))
+        master = soft_duck(master, t_ms, min(t_ms+pause_len, length_ms), 6.0)
+
+    big_at = int(T["big_pause_at_sec"] * 1000)
+    roll_len = int(T["big_pause_roll_len_sec"] * 1000)
+    silence_len = int(T["sudden_silence_len_sec"] * 1000)
+
+    roll = load_first_audio(ASSETS["drum_roll"])
+    if roll is None:
+        roll = (Sine(400).to_audio_segment(duration=roll_len).apply_gain(-18)).fade_in(roll_len//2).fade_out(30)
+    roll = roll.set_frame_rate(SR)
+    master = soft_duck(master, big_at, min(big_at+roll_len, length_ms), abs(L["duck_db"]))
+    master = master.overlay(roll, position=big_at)
+    master = master[:len(master)]  # ensure
+
+    master = insert_silence(master, big_at + roll_len, silence_len)
+
+    big_yell_pool = load_many(ASSETS["yells_male"])
+    if big_yell_pool:
+        big_yell = random.choice(big_yell_pool)
+    else:
+        big_yell = Sine(500).to_audio_segment(duration=400).apply_gain(-1)
+    big_yell = big_yell.apply_gain(L["big_yell_db"])
+    big_yell_pos = big_at + roll_len + silence_len
+    master = master.overlay(big_yell, position=big_yell_pos)
+
+    mutters = load_many(ASSETS["mutters"])
+    if not mutters:
+        mutters = [Sine(220).to_audio_segment(duration=800).apply_gain(-24)]
+
+    for i in range(C["mutters_instances"]):
+        start_lo = int((CONFIG["timing"]["intro_music_only_sec"]+1.0)*1000)
+        start_hi = int((DURATION_SEC-3.0)*1000)
+        pos = random.randint(start_lo, start_hi)
+        if big_at < pos < (big_yell_pos + 300):
+            pos = big_yell_pos + 300
+        seg = random.choice(mutters).apply_gain(L["mutter_db"] + random.uniform(-3, 2))
+        seg = add_echo(seg, delay_ms=180, decay=0.45)
+        seg = seg.fade_in(60).fade_out(80)
+        master = master.overlay(seg, position=pos)
+
+    males = big_yell_pool or [Sine(600).to_audio_segment(duration=250).apply_gain(-8)]
+    females = load_many(ASSETS["screams_female"]) or [Sine(900).to_audio_segment(duration=180).apply_gain(-6)]
+
+    events = []
+    for _ in range(C["small_yells"]):
+        events.append(("male", random.random()))
+    for _ in range(C["female_screams"]-1):
+        events.append(("female", random.random()))
+    random.shuffle(events)
+
+    start_window = big_yell_pos + 200
+    end_window = int((DURATION_SEC-2.0)*1000)
+    for who, _ in events:
+        pos = random.randint(start_window, end_window)
+        if who == "male":
+            src = random.choice(males)
+            gain = L["small_yell_db"]
+            distant = random.random() < 0.4
+        else:
+            src = random.choice(females)
+            gain = L["female_scream_db"]
+            distant = True
+        seg = src.apply_gain(gain + random.uniform(-2, 2))
+        if distant:
+            seg = lowpass(seg, CONFIG["fx"]["muffle_lp_hz"])
+            seg = add_echo(seg, delay_ms=CONFIG["fx"]["echo_long_ms"], decay=CONFIG["fx"]["echo_decay"])
+        else:
+            seg = add_echo(seg, delay_ms=CONFIG["fx"]["echo_short_ms"], decay=CONFIG["fx"]["echo_decay"])
+        if random.random() < 0.45:
+            duck_len = min(len(seg) + 80, 600)
+            master = soft_duck(master, pos, pos + duck_len, abs(L["duck_db"]))
+        master = master.overlay(seg, position=pos)
+
+    # Band duck & swell
+    master = soft_duck(master,
+        int(CONFIG["timing"]["band_duck_start_sec"]*1000),
+        int(CONFIG["timing"]["band_duck_end_sec"]*1000),
+        abs(L["duck_db"]))
+    master = ramp_gain(master,
+        int(CONFIG["timing"]["band_swell_back_start_sec"]*1000),
+        int(CONFIG["timing"]["band_swell_back_end_sec"]*1000),
+        start_db=-8.0, end_db=0.0)
+
+    final_t = int(CONFIG["timing"]["final_female_scream_at_sec"]*1000)
+    final_src = random.choice(females)
+    final = final_src.apply_gain(L["female_scream_db"] + 6.0)
+    final = add_echo(final, delay_ms=int(CONFIG["fx"]["echo_long_ms"]*0.9), decay=CONFIG["fx"]["echo_decay"]*1.05)
+    master = master.overlay(final, position=final_t)
+
+    master = effects.normalize(master)
+    target_len = int(DURATION_SEC*1000 + CONFIG["timing"]["end_pad_sec"]*1000)
+    master = master[:target_len]
+
+    out_wav = (BUILD / "full_chaos_raw.wav").as_posix()
+    out_mp3 = (BUILD / "full_chaos_raw.mp3").as_posix()
+    master.export(out_wav, format="wav")
+    master.export(out_mp3, format="mp3", bitrate="320k")
+    print("Exported:", out_wav, out_mp3)
+
+if __name__ == "__main__":
+    main()
+"""
+
+script_path = os.path.join(root, "full_chaos_builder.py")
+with open(script_path, "w", encoding="utf-8") as f:
+    f.write(builder)
+
+print("Gist-style script is ready. Copy `full_chaos_builder.py` and asset folders from kit.")
+print("Script location:", script_path)
+::contentReference[oaicite:0]{index=0}
